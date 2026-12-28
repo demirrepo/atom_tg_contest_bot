@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import io
+import logging
 from html import escape
 
 from aiogram import Router, F, Bot
@@ -20,8 +21,19 @@ router = Router()
 router.message.filter(F.chat.type == "private", F.from_user.id.in_(ADMIN_IDS))
 router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 
-START, STOP = "▶️ Konkursni boshlash", "⏹ Konkursni to'xtatish"
-TABLE, FILE, SEND = "📊 Ishtirokchilar", "📥 Excel fayl", "📢 Xabar yuborish"
+START = "🚀 Konkursni boshlash"
+STOP = "🏁 Konkursni yakunlash"
+TABLE = "📊 Ishtirokchilar reytingi"
+FILE = "📥 CSV hisobot"
+SEND = "📢 E'lon yuborish"
+
+STATUS_LABELS = {
+    "active": "🟢 Faol",
+    "closing": "🟡 Yakunlanmoqda",
+    "stopped": "🏁 Yakunlangan",
+    "yo'q": "⚪ Hali boshlanmagan",
+}
+MEDALS = {1: "🥇", 2: "🥈", 3: "🥉", 4: "4️⃣", 5: "5️⃣"}
 
 
 class Broadcast(StatesGroup):
@@ -29,17 +41,31 @@ class Broadcast(StatesGroup):
 
 
 def menu():
-    return ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
-        [KeyboardButton(text=START), KeyboardButton(text=STOP)],
-        [KeyboardButton(text=TABLE), KeyboardButton(text=FILE)],
-        [KeyboardButton(text=SEND)],
-    ])
+    return ReplyKeyboardMarkup(
+        resize_keyboard=True,
+        keyboard=[
+            [KeyboardButton(text=START), KeyboardButton(text=STOP)],
+            [KeyboardButton(text=TABLE), KeyboardButton(text=FILE)],
+            [KeyboardButton(text=SEND)],
+        ],
+    )
 
 
 def inline(*buttons):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=text, callback_data=data)] for text, data in buttons
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=data)]
+            for text, data in buttons
+        ]
+    )
+
+
+def medal(position: int) -> str:
+    return MEDALS.get(position, f"{position}.")
+
+
+def display_name(value) -> str:
+    return escape(str(value or "Ishtirokchi"))
 
 
 @router.message(CommandStart())
@@ -48,25 +74,45 @@ async def panel(message: Message, state: FSMContext):
     await state.clear()
     await db.save_user(message.from_user)
     contest = await db.last_contest()
-    status = contest["status"] if contest else "yo'q"
-    await message.answer(f"👑 Admin paneli\nKonkurs holati: {status}", reply_markup=menu())
+    raw_status = contest["status"] if contest else "yo'q"
+    status = STATUS_LABELS.get(raw_status, escape(str(raw_status)))
+    await message.answer(
+        "👑 <b>ATOM — ADMIN PANELI</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📌 <b>Konkurs holati:</b> {status}\n\n"
+        "Kerakli amalni quyidagi menyudan tanlang.",
+        reply_markup=menu(),
+    )
 
 
 @router.message(F.text == START)
 async def start_contest(message: Message, state: FSMContext):
     await state.clear()
     if await db.start_contest():
-        await message.answer("✅ Yangi konkurs boshlandi.")
+        await message.answer(
+            "🎉 <b>YANGI KONKURS BOSHLANDI!</b>\n\n"
+            "✅ Ishtirokchilarni ro'yxatga olish boshlandi.\n"
+            "📊 Takliflar va ballar avtomatik hisoblanadi.\n\n"
+            "Omad tilaymiz! 🚀"
+        )
     else:
-        await message.answer("Avvalgi konkurs hali tugamagan. Avval uni to'xtating.")
+        await message.answer(
+            "⚠️ <b>Oldingi konkurs hali yakunlanmagan.</b>\n\n"
+            "Yangi konkursni boshlashdan oldin amaldagi konkursni yakunlang."
+        )
 
 
 @router.message(F.text == STOP)
 async def ask_stop(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Ishonchingiz komilmi? Uni qayta davom ettirib bo'lmaydi.",
-        reply_markup=inline(("Ha, to'xtatish", "stop_yes"), ("Bekor qilish", "cancel")),
+        "🏁 <b>KONKURSNI YAKUNLASH</b>\n\n"
+        "Konkursni yakunlashni xohlaysizmi?\n"
+        "⚠️ Yakuniy tekshiruvdan so'ng natijalar hisoblanadi va konkursni davom ettirib bo'lmaydi.",
+        reply_markup=inline(
+            ("✅ Ha, yakunlash", "stop_yes"),
+            ("↩️ Bekor qilish", "cancel"),
+        ),
     )
 
 
@@ -75,10 +121,16 @@ async def stop(callback: CallbackQuery, bot: Bot):
     await callback.answer()
     contest = await db.last_contest()
     if not contest or contest["status"] == "stopped":
-        return await callback.message.edit_text("Faol konkurs yo'q.")
+        return await callback.message.edit_text(
+            "ℹ️ <b>Faol konkurs mavjud emas.</b>"
+        )
 
     await db.set_status(contest["id"], "closing")
-    await callback.message.edit_text("⏳ Yakuniy tekshiruv ketmoqda...")
+    await callback.message.edit_text(
+        "⏳ <b>YAKUNIY TEKSHIRUV</b>\n\n"
+        "Ishtirokchilarning kanal a'zoligi qayta tekshirilmoqda.\n"
+        "Iltimos, jarayon tugaguncha kuting..."
+    )
     failed = 0
     for user_id in await db.counted_ids(contest["id"]):
         if await sync_point(bot, contest["id"], user_id) is None:
@@ -87,18 +139,31 @@ async def stop(callback: CallbackQuery, bot: Bot):
 
     if failed:
         return await callback.message.answer(
-            f"⚠️ {failed} kishini tekshirib bo'lmadi. Bot kanallarda admin ekanini tekshiring "
-            "va to'xtatish tugmasini yana bosing."
+            f"⚠️ <b>Yakuniy tekshiruv to'liq yakunlanmadi.</b>\n\n"
+            f"🔎 Tekshirib bo'linmagan foydalanuvchilar: <b>{failed}</b>\n\n"
+            "Bot ikkala kanalda ham administrator ekanini tekshiring, so'ng yakunlash tugmasini yana bosing."
         )
 
     await db.set_status(contest["id"], "stopped")
     top = (await db.ranking(contest["id"]))[:5]
     lines = []
-    for n, row in enumerate((r for r in top if r["score"]), 1):
-        who = f"@{row['username']}" if row["username"] else row["phone"] or f"ID {row['user_id']}"
-        lines.append(f"{n}. {row['name']} ({who}) — {row['score']}")
+    for position, row in enumerate((r for r in top if r["score"]), 1):
+        who = (
+            f"@{row['username']}"
+            if row["username"]
+            else row["phone"] or f"ID {row['user_id']}"
+        )
+        lines.append(
+            f"{medal(position)} <b>{display_name(row['name'])}</b> — "
+            f"<b>{row['score']} ball</b>\n   <code>{escape(str(who))}</code>"
+        )
+    leaderboard = "\n\n".join(lines) or "Hozircha ball to'plagan ishtirokchilar yo'q."
     await callback.message.answer(
-        "🏁 Konkurs yakunlandi. TOP 5:\n\n" + ("\n".join(lines) or "Ball yo'q.")
+        "🏆 <b>KONKURS YAKUNLANDI!</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "🎖 <b>ENG FAOL 5 ISHTIROKCHI</b>\n\n"
+        f"{leaderboard}\n\n"
+        "Barcha ishtirokchilarga rahmat! 💙"
     )
 
 
@@ -107,9 +172,18 @@ async def table(message: Message, state: FSMContext):
     await state.clear()
     contest = await db.last_contest()
     rows = await db.ranking(contest["id"]) if contest else []
-    lines = [f"{n:>2} {r['score']:>4}  {r['name'][:20]}" for n, r in enumerate(rows[:30], 1)]
-    body = escape("\n".join([" # Ball  Ism"] + lines))
-    await message.answer(f"Ishtirokchilar: {len(rows)}\n<pre>{body}</pre>", parse_mode="HTML")
+    lines = [
+        f"{position:>2} {row['score']:>4}  {str(row['name'] or 'Ishtirokchi')[:20]}"
+        for position, row in enumerate(rows[:30], 1)
+    ]
+    body = escape("\n".join([" #  BALL  ISM"] + lines))
+    await message.answer(
+        "📊 <b>ISHTIROKCHILAR REYTINGI</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 <b>Jami ishtirokchilar:</b> {len(rows)}\n\n"
+        f"<pre>{body}</pre>\n"
+        "ℹ️ Reyting eng ko'p ball to'plagan ishtirokchilar bo'yicha saralangan.",
+    )
 
 
 def safe(value):
@@ -123,24 +197,36 @@ async def export(message: Message, state: FSMContext):
     await state.clear()
     contest = await db.last_contest()
     if not contest:
-        return await message.answer("Hali konkurs bo'lmagan.")
+        return await message.answer(
+            "📭 <b>Eksport qilish uchun ma'lumot topilmadi.</b>\n\nHali konkurs o'tkazilmagan."
+        )
+    rows = await db.ranking(contest["id"])
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["O'rin", "Ism", "Username", "Telefon", "Telegram ID", "Ball"])
-    for n, row in enumerate(await db.ranking(contest["id"]), 1):
+    for position, row in enumerate(rows, 1):
         writer.writerow([
-            n, safe(row["name"]), row["username"] or "", safe(row["phone"]),
+            position, safe(row["name"]), row["username"] or "", safe(row["phone"]),
             row["user_id"], row["score"],
         ])
     data = out.getvalue().encode("utf-8-sig")
-    await message.answer_document(BufferedInputFile(data, filename="konkurs.csv"))
+    await message.answer_document(
+        BufferedInputFile(data, filename="atom_konkurs_hisoboti.csv"),
+        caption=(
+            "📥 <b>ISHTIROKCHILAR HISOBOTI TAYYOR!</b>\n\n"
+            f"👥 Jami: <b>{len(rows)} nafar</b>\n"
+            "📊 Fayl CSV formatida tayyorlandi."
+        ),
+    )
 
 
 @router.message(F.text == SEND)
 async def ask_message(message: Message, state: FSMContext):
     await state.set_state(Broadcast.waiting)
     await message.answer(
-        "✍️ Yubormoqchi bo'lgan xabaringizni yuboring.",
+        "📢 <b>UMUMIY E'LON YUBORISH</b>\n\n"
+        "Barcha ro'yxatdan o'tgan foydalanuvchilarga yubormoqchi bo'lgan xabaringizni jo'nating.\n"
+        "ℹ️ Matn, rasm yoki boshqa Telegram xabarini yuborishingiz mumkin.",
         reply_markup=inline(("❌ Bekor qilish", "cancel")),
     )
 
@@ -148,16 +234,20 @@ async def ask_message(message: Message, state: FSMContext):
 @router.callback_query(F.data == "cancel")
 async def cancel(callback: CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.message.edit_text("Bekor qilindi.")
-    await callback.answer()
+    await callback.message.edit_text("↩️ <b>Amal bekor qilindi.</b>")
+    await callback.answer("Bekor qilindi")
 
 
 @router.message(Broadcast.waiting)
 async def broadcast(message: Message, state: FSMContext):
     await state.clear()
-    status = await message.answer("⏳ Yuborilmoqda...")
-    sent = failed = 0
     user_ids = await db.all_user_ids()
+    status = await message.answer(
+        "⏳ <b>E'lon yuborilmoqda...</b>\n\n"
+        f"👥 Qabul qiluvchilar: <b>{len(user_ids)}</b>\n"
+        "Iltimos, jarayon tugaguncha kuting."
+    )
+    sent = failed = 0
 
     # 20 messages/second is a conservative pace for a normal bot broadcast.
     for user_id in user_ids:
@@ -168,10 +258,14 @@ async def broadcast(message: Message, state: FSMContext):
             failed += 1
             # A blocked bot or deleted account is expected; keep a count for the admin.
             if failed <= 5:
-                import logging
-                logging.getLogger(__name__).info("Broadcast to %s failed: %s", user_id, exc)
+                logging.getLogger(__name__).info(
+                    "Broadcast to %s failed: %s", user_id, exc
+                )
         await asyncio.sleep(0.05)
 
     await status.edit_text(
-        f"✅ Xabar yuborish yakunlandi.\nYuborildi: {sent}\nYuborilmadi: {failed}"
+        "✅ <b>E'LON YUBORISH YAKUNLANDI</b>\n\n"
+        f"📬 Muvaffaqiyatli yetkazildi: <b>{sent}</b>\n"
+        f"⚠️ Yetkazilmadi: <b>{failed}</b>\n\n"
+        "Hisobot yakunlandi."
     )

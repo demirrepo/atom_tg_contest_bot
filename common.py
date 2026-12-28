@@ -67,8 +67,13 @@ async def sync_point(bot: Bot, contest_id: int, user_id: int, membership=None):
     if inviter:
         score = await db.score_of(contest_id, inviter)
         text = (
-            "✅ +1 ball! Taklifingiz kanallarga a'zo bo'ldi."
-            if ok else "⚠️ -1 ball. Taklifingiz kanaldan chiqib ketdi."
+            "🎉 <b>+1 BALL QO'SHILDI!</b>\n\n"
+            "👥 Siz taklif qilgan foydalanuvchi ikkala kanalga ham a'zo bo'ldi.\n"
+            f"🎯 <b>Jami balingiz:</b> {score} ball"
+            if ok else
+            "⚠️ <b>1 BALL AYIRILDI</b>\n\n"
+            "👤 Siz taklif qilgan foydalanuvchi kanallardan biriga a'zolikni tark etdi.\n"
+            f"🎯 <b>Jami balingiz:</b> {score} ball"
         )
-        await notify(bot, inviter, f"{text}\nBalingiz: {score}")
+        await notify(bot, inviter, text)
     return ok
