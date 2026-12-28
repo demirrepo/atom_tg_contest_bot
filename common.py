@@ -11,51 +11,64 @@ log = logging.getLogger(__name__)
 
 
 async def call(method, *args, **kwargs):
-    """Run a Telegram request. If Telegram says 'slow down', wait and retry."""
+    """Retry Telegram requests when Telegram explicitly asks us to slow down."""
     while True:
         try:
             return await method(*args, **kwargs)
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
+        except TelegramRetryAfter as exc:
+            delay = float(exc.retry_after) + 1
+            log.warning("Telegram rate limit reached; retrying in %.1f seconds", delay)
+            await asyncio.sleep(delay)
 
 
 async def memberships(bot: Bot, user_id: int):
-    """One True/False per channel. None = could not check (never change scores then)."""
+    """Return channel membership booleans; None means verification failed."""
     result = []
     for chat_id, _ in CHANNELS:
         try:
-            m = await call(bot.get_chat_member, chat_id, user_id)
-            inside = m.status not in ("left", "kicked") and getattr(m, "is_member", True)
-        except TelegramBadRequest as e:
-            text = str(e).lower()
-            if not any(s in text for s in ("user not found", "member not found", "participant_id_invalid")):
-                log.error("Cannot check channel %s: %s", chat_id, e)
+            member = await call(bot.get_chat_member, chat_id, user_id)
+            inside = member.status not in ("left", "kicked") and getattr(
+                member, "is_member", True
+            )
+        except TelegramBadRequest as exc:
+            message = str(exc).lower()
+            if not any(term in message for term in (
+                "user not found", "member not found", "participant_id_invalid"
+            )):
+                log.error("Cannot check membership in channel %s: %s", chat_id, exc)
                 return None
             inside = False
-        except Exception as e:
-            log.error("Cannot check channel %s: %s", chat_id, e)
+        except Exception:
+            log.exception("Membership check failed for channel %s", chat_id)
             return None
-        result.append(inside)
+        result.append(bool(inside))
     return result
 
 
 async def notify(bot: Bot, user_id: int, text: str):
     try:
         await call(bot.send_message, user_id, text)
-    except Exception as e:
-        log.info("Message to %s not sent: %s", user_id, e)
+    except Exception as exc:
+        log.info("Could not notify inviter %s: %s", user_id, exc)
 
 
-async def sync_point(bot: Bot, contest_id: int, user_id: int):
-    """Give or take the inviter's point, based on the invited person's channels."""
-    inside = await memberships(bot, user_id)
+async def sync_point(bot: Bot, contest_id: int, user_id: int, membership=None):
+    """Synchronize an invitee's point. Optional membership avoids duplicate API calls."""
+    participant = await db.get_participant(contest_id, user_id)
+    if not participant or participant["invited_by"] is None:
+        return False
+
+    inside = membership if membership is not None else await memberships(bot, user_id)
     if inside is None:
         return None
+
     ok = all(inside)
     inviter = await db.set_counted(contest_id, user_id, ok)
     if inviter:
         score = await db.score_of(contest_id, inviter)
-        text = "✅ +1 ball! Taklifingiz kanallarga a'zo bo'ldi." if ok else \
-               "⚠️ -1 ball. Taklifingiz kanaldan chiqib ketdi."
+        text = (
+            "✅ +1 ball! Taklifingiz kanallarga a'zo bo'ldi."
+            if ok else "⚠️ -1 ball. Taklifingiz kanaldan chiqib ketdi."
+        )
         await notify(bot, inviter, f"{text}\nBalingiz: {score}")
     return ok
